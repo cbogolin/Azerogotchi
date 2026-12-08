@@ -1,0 +1,8 @@
+## Interface: 16001
+## Title: Azerogotchi
+## Notes: A Tamagotchi-style tracker for your companion pets. Feed it, pet it, and watch it level up as you adventure.
+## Author: You
+## Version: 0.4
+## SavedVariables: AzerogotchiDB, BogPetPalDB
+
+Azerogotchi.lua

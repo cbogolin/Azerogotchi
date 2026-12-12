@@ -35,6 +35,7 @@ local DEFAULTS = {
     alphas = { shell = 1, screen = 1, ink = 1, border = 1, title = 1 }, -- per-color opacity
     themeIndex = 1,
     shapeIndex = 1,
+    styleIndex = 1,
     colors = {
         shell  = {0.96, 0.62, 0.78},
         screen = {0.61, 0.74, 0.06},
@@ -64,8 +65,8 @@ local FONT_CHOICES = {
     { name = "2002 (blocky)",  path = "Fonts\\2002.TTF" },
 }
 
-local function SetFS(fs, size)
-    local choice = FONT_CHOICES[(DB and DB.fontIndex) or 1] or FONT_CHOICES[1]
+local function SetFS(fs, size, forceIndex)
+    local choice = FONT_CHOICES[forceIndex or (DB and DB.fontIndex) or 1] or FONT_CHOICES[1]
     local path = choice.path or STANDARD_TEXT_FONT
     local flags = (DB and DB.pixel) and "MONOCHROME" or ""
     local ok = fs:SetFont(path, size, flags)
@@ -75,22 +76,153 @@ end
 ---------------------------------------------------------------------
 -- Window shapes and themes
 ---------------------------------------------------------------------
--- rt/rb = corner radius (top/bottom), padTop/padSide = space around the LCD,
--- btnPad = how far the bottom buttons sit from the sides. padTop includes a
--- 16px row for the icon buttons.
+---------------------------------------------------------------------
+-- Window shapes
+-- Every shape is a function spans(y, W, H) that returns the horizontal
+-- pieces of the window at height y. The border and fill are worked out from
+-- that outline, so shapes can have antennas, prongs, keychain tabs and so on.
+---------------------------------------------------------------------
+local function MergeSpans(list)
+    table.sort(list, function(a, b) return a[1] < b[1] end)
+    local out = {}
+    for _, sp in ipairs(list) do
+        local last = out[#out]
+        if last and sp[1] <= last[2] then
+            last[2] = math.max(last[2], sp[2])
+        else
+            out[#out + 1] = { sp[1], sp[2] }
+        end
+    end
+    return out
+end
+
+-- How far a rounded/chamfered corner pulls in at distance d from the edge
+local function CornerInset(d, r, kind)
+    if r <= 0 or d >= r then return 0 end
+    if kind == "chamfer" then return r - d end
+    local dy = r - d
+    return r - math.sqrt(math.max(0, r * r - dy * dy))
+end
+
+local function CornerShape(rt, rb, kind)
+    return function(y, W, H)
+        local i = math.max(CornerInset(y, rt, kind), CornerInset(H - y, rb, kind))
+        return { { i, W - i } }
+    end
+end
+
+-- Original Tamagotchi: a plain egg (narrow top, widest below the middle).
+local function TamagotchiShape()
+    local t0 = 0.6
+    return function(y, W, H)
+        local cx = W / 2
+        local u = y / H
+        local d = (u < t0) and (u - t0) / t0 or (u - t0) / (1 - t0)
+        local half = cx * math.sqrt(math.max(0, 1 - d * d))
+        return { { cx - half, cx + half } }
+    end
+end
+
+-- Original Digivice: a rounded oval body with a short antenna nub.
+local function DigiviceShape()
+    local top, n = 16, 2.6
+    return function(y, W, H)
+        local cx = W / 2
+        local spans = {}
+        if y >= top then
+            local b = (H - top) / 2
+            local v = math.abs((y - top - b) / b)
+            if v <= 1 then
+                local half = cx * (1 - v ^ n) ^ (1 / n)
+                spans[#spans + 1] = { cx - half, cx + half }
+            end
+        end
+        if y < top + 4 then spans[#spans + 1] = { cx - 6, cx + 6 } end
+        return MergeSpans(spans)
+    end
+end
+
+-- D-3 (Adventure 02): taller and more oblong, long antenna, side grips.
+local function D3Shape()
+    local top, g = 28, 7
+    return function(y, W, H)
+        local cx = W / 2
+        local spans = {}
+        if y < top + 4 then spans[#spans + 1] = { cx - 5, cx + 5 } end
+        if y >= top then
+            local gripFrom = top + (H - top) * 0.55
+            local i
+            if y < gripFrom then
+                i = g + CornerInset(y - top, 30, "round")
+            else
+                i = CornerInset(H - y, 24, "round")
+            end
+            spans[#spans + 1] = { i, W - i }
+        end
+        return MergeSpans(spans)
+    end
+end
+
+-- D-Ark / D-Power (Tamers): wide rounded body with two prongs on top.
+local function DArkShape()
+    local top = 22
+    return function(y, W, H)
+        local spans = {}
+        if y < top + 4 then
+            for _, fx in ipairs({ 0.26, 0.74 }) do
+                spans[#spans + 1] = { W * fx - 8, W * fx + 8 }
+            end
+        end
+        if y >= top then
+            local i = math.max(CornerInset(y - top, 18, "round"), CornerInset(H - y, 22, "round"))
+            spans[#spans + 1] = { i, W - i }
+        end
+        return MergeSpans(spans)
+    end
+end
+
+-- D-Scanner / D-Tector (Frontier): angular body, raised block on top,
+-- big cut bottom corners.
+local function DScannerShape()
+    local top = 14
+    return function(y, W, H)
+        local cx = W / 2
+        local spans = {}
+        if y < top + 3 then
+            local i = CornerInset(y, 8, "chamfer")
+            spans[#spans + 1] = { cx - 30 + i, cx + 30 - i }
+        end
+        if y >= top then
+            local i = math.max(CornerInset(y - top, 12, "chamfer"), CornerInset(H - y, 34, "chamfer"))
+            spans[#spans + 1] = { i, W - i }
+        end
+        return MergeSpans(spans)
+    end
+end
+
+-- padTop includes a 16px row for the icon buttons. btnPad only affects how wide
+-- the window is; btnBottom is the gap under the three buttons. Optional:
+-- iconCenter (icon row centered) and titleY (where the title sits).
 local SHAPES = {
-    { name = "Square",  rt = 0,  rb = 0,  kind = "round",   padTop = 42, padSide = 12, btnPad = 14 },
-    { name = "Rounded", rt = 22, rb = 22, kind = "round",   padTop = 46, padSide = 14, btnPad = 16 },
-    { name = "Chamfer", rt = 16, rb = 16, kind = "chamfer", padTop = 44, padSide = 12, btnPad = 14 },
-    { name = "Egg",     rt = 64, rb = 44, kind = "round",   padTop = 58, padSide = 18, btnPad = 22 },
-    { name = "Capsule", rt = 48, rb = 48, kind = "round",   padTop = 56, padSide = 16, btnPad = 22 },
-    { name = "Octagon", rt = 30, rb = 30, kind = "chamfer", padTop = 50, padSide = 16, btnPad = 22 },
+    { name = "Square",     spans = CornerShape(0, 0, "round"),     padTop = 42, padSide = 12, btnPad = 8,  btnBottom = 14 },
+    { name = "Rounded",    spans = CornerShape(22, 22, "round"),   padTop = 46, padSide = 14, btnPad = 8,  btnBottom = 14 },
+    { name = "Chamfer",    spans = CornerShape(16, 16, "chamfer"), padTop = 44, padSide = 12, btnPad = 8,  btnBottom = 14 },
+    { name = "Tamagotchi", spans = TamagotchiShape(), padTop = 76, padSide = 72, btnPad = 30, btnBottom = 100,
+      iconCenter = true, titleY = 44 },
+    { name = "Capsule",    spans = CornerShape(48, 48, "round"),   padTop = 56, padSide = 16, btnPad = 12, btnBottom = 24 },
+    { name = "Octagon",    spans = CornerShape(30, 30, "chamfer"), padTop = 50, padSide = 16, btnPad = 12, btnBottom = 24 },
+    { name = "Digivice",   spans = DigiviceShape(), padTop = 66, padSide = 56, btnPad = 30, btnBottom = 80,
+      iconCenter = true, titleY = 28 },
+    { name = "D-3",        spans = D3Shape(),       padTop = 78, padSide = 28, btnPad = 8,  btnBottom = 14, titleY = 40 },
+    { name = "D-Ark",      spans = DArkShape(),     padTop = 64, padSide = 22, btnPad = 8,  btnBottom = 14, titleY = 30 },
+    { name = "D-Scanner",  spans = DScannerShape(), padTop = 62, padSide = 22, btnPad = 16, btnBottom = 24, titleY = 26 },
 }
 
 -- shape = index into SHAPES; border/title are optional (default: dark shell)
 local THEMES = {
     { name = "Classic Egg",  shape = 4, shell = {0.96, 0.62, 0.78}, screen = {0.61, 0.74, 0.06}, ink = {0.06, 0.22, 0.06} },
-    { name = "Digivice",     shape = 3, shell = {0.35, 0.50, 0.72}, screen = {0.62, 0.76, 0.56}, ink = {0.08, 0.20, 0.10} },
+    { name = "Digivice",     shape = 7, shell = {0.93, 0.58, 0.16}, screen = {0.62, 0.76, 0.56}, ink = {0.08, 0.20, 0.10},
+      border = {0.32, 0.32, 0.35}, title = {0.98, 0.95, 0.85} },
     { name = "Giga Pet",     shape = 2, shell = {0.22, 0.68, 0.66}, screen = {0.80, 0.86, 0.58}, ink = {0.14, 0.24, 0.12} },
     { name = "Game & Watch", shape = 1, shell = {0.86, 0.70, 0.26}, screen = {0.76, 0.76, 0.70}, ink = {0.12, 0.12, 0.12} },
     { name = "Mono LCD",     shape = 1, shell = {0.16, 0.16, 0.18}, screen = {0.72, 0.78, 0.70}, ink = {0.05, 0.08, 0.05} },
@@ -112,6 +244,51 @@ local THEMES = {
       border = {0.85, 0.45, 0.60}, title = {0.80, 0.35, 0.55} },
     { name = "Frostmourne",  shape = 6, shell = {0.08, 0.14, 0.22}, screen = {0.70, 0.88, 0.95}, ink = {0.05, 0.15, 0.30},
       border = {0.40, 0.75, 1.00}, title = {0.60, 0.90, 1.00} },
+    -- World of Warcraft: Forever: forged bronze, dark leather, parchment, pewter
+    { name = "Forever Bronze",  shape = 3, shell = {0.34, 0.24, 0.12}, screen = {0.88, 0.80, 0.60}, ink = {0.22, 0.14, 0.06},
+      border = {0.80, 0.64, 0.25}, title = {0.95, 0.82, 0.45} },
+    { name = "Forever Leather", shape = 2, shell = {0.18, 0.11, 0.08}, screen = {0.09, 0.07, 0.05}, ink = {0.92, 0.78, 0.38},
+      border = {0.70, 0.56, 0.22}, title = {0.90, 0.75, 0.35} },
+    { name = "Forever Pewter",  shape = 6, shell = {0.48, 0.50, 0.53}, screen = {0.70, 0.76, 0.78}, ink = {0.12, 0.15, 0.20},
+      border = {0.22, 0.24, 0.27}, title = {0.88, 0.90, 0.93} },
+    -- Digivice generations
+    { name = "D-3",          shape = 8,  shell = {0.20, 0.35, 0.70}, screen = {0.66, 0.80, 0.62}, ink = {0.08, 0.20, 0.10},
+      border = {0.20, 0.70, 0.35}, title = {0.95, 0.95, 0.95} },
+    { name = "D-Ark",        shape = 9,  shell = {0.75, 0.77, 0.80}, screen = {0.62, 0.78, 0.70}, ink = {0.06, 0.18, 0.12},
+      border = {0.75, 0.15, 0.15}, title = {0.75, 0.15, 0.15} },
+    { name = "D-Scanner",    shape = 10, shell = {0.65, 0.10, 0.10}, screen = {0.70, 0.78, 0.60}, ink = {0.08, 0.12, 0.06},
+      border = {0.08, 0.08, 0.08}, title = {0.95, 0.80, 0.30} },
+    -- Full "Forever UI" styles. These change the frame, buttons, bars and the
+    -- settings windows too, not only the colors. (style = index into STYLES)
+    { name = "Forever Enhanced", shape = 2, style = 2, font = 2,
+      shell = {0.08, 0.08, 0.10}, screen = {0.04, 0.05, 0.07}, ink = {0.96, 0.84, 0.50},
+      border = {0.62, 0.50, 0.24}, title = {0.98, 0.88, 0.62} },
+    { name = "Forever Classic", shape = 1, style = 3, font = 2,
+      shell = {0.40, 0.38, 0.35}, screen = {0.09, 0.08, 0.07}, ink = {1.00, 0.82, 0.10},
+      border = {0.58, 0.47, 0.26}, title = {1.00, 0.82, 0.00} },
+    { name = "Forever Parchment", shape = 1, style = 4, font = 2,
+      shell = {0.40, 0.38, 0.35}, screen = {0.90, 0.82, 0.62}, ink = {0.25, 0.15, 0.05},
+      border = {0.58, 0.47, 0.26}, title = {1.00, 0.82, 0.00} },
+    { name = "Forever Alliance", shape = 1, style = 3, font = 2,
+      shell = {0.22, 0.30, 0.46}, screen = {0.06, 0.09, 0.16}, ink = {0.95, 0.80, 0.35},
+      border = {0.78, 0.62, 0.22}, title = {0.98, 0.84, 0.40} },
+    { name = "Forever Horde", shape = 1, style = 3, font = 2,
+      shell = {0.33, 0.16, 0.13}, screen = {0.10, 0.06, 0.05}, ink = {0.95, 0.72, 0.45},
+      border = {0.30, 0.30, 0.33}, title = {0.90, 0.35, 0.25} },
+}
+
+-- Interface styles: what the window is built from, beyond its colors.
+--   Flat      plain colored shapes (the original look)
+--   Enhanced  modern WoW: flat dark panels with thin gold lines
+--   Classic   old WoW: stone body, beveled metal border, rivets, wings, metal buttons
+--   Parchment Classic plus a parchment screen (quest-log look)
+local STYLES = {
+    { name = "Flat" },
+    { name = "Enhanced",  thin = true, outline = true },
+    { name = "Classic",   bevel = true, bezel = true, studs = true, wings = true, stone = true,
+      trough = true, btnBevel = true },
+    { name = "Parchment", bevel = true, bezel = true, studs = true, wings = true, stone = true,
+      trough = true, btnBevel = true, parchment = true, titleFont = 4 },
 }
 
 local function ThemeColor(t, key)
@@ -135,7 +312,7 @@ local pendingLayout = false
 local animEnd, animNext, animId, animReplayAt, finishEvent
 local attnActive, lastAttnMsg, lastAttnSound = false, 0, 0
 local lastLoot = 0
-local ToggleOptions, ToggleInfo, UpdateInfo, TogglePicker -- defined later
+local ToggleOptions, ToggleInfo, UpdateInfo, TogglePicker, SkinAll -- defined later
 local page = 1            -- 1 pet, 2 stats, 3 diary, 4 play
 local lcdDiaryOffset = 0
 local game = { num = nil, streak = 0, msg = nil }
@@ -251,6 +428,8 @@ local MESS = { "...#...", "..###..", ".#####.", ".#####.", "#######" }
 local PAW  = { "#.#.#.#", ".......", "..###..", ".#####.", ".#####.", "..###.." }
 local MINI = { ".......", ".......", ".......", ".......", ".......", "#######", "#######" }
 local MAXI = { "#######", "#.....#", "#.....#", "#.....#", "#.....#", "#.....#", "#######" }
+local WING_L = { "......##", "....####", "..######", "#######.", ".#####..", "..###...", "...#...." }
+local WING_R = { "##......", "####....", "######..", ".#######", "..#####.", "...###..", "....#..." }
 local ATTN = { "##", "##", "##", "##", "..", "##" }
 local EGG = {
     "....###....",
@@ -408,102 +587,132 @@ end
 ---------------------------------------------------------------------
 -- Window shape: drawn from colored strips so corners can be rounded
 ---------------------------------------------------------------------
-local function ShapeRows(W, H, shape)
-    local rows = {}
-    local step = 2
-    local function inset(y, r, kind)
-        if r <= 0 or y >= r then return 0 end
-        if kind == "chamfer" then return r - y end
-        local dy = r - y
-        return r - math.sqrt(math.max(0, r * r - dy * dy))
-    end
-    local rt = math.min(shape.rt, H / 2)
-    local rb = math.min(shape.rb, H / 2)
-
-    local y = 0
-    while y < rt do
-        rows[#rows + 1] = { y0 = y, y1 = math.min(y + step, rt),
-                            inset = inset(y + step / 2, rt, shape.kind) }
-        y = y + step
-    end
-    if H - rb > rt then
-        rows[#rows + 1] = { y0 = rt, y1 = H - rb, inset = 0 }
-    end
-    local bottoms = {}
-    local yb = 0
-    while yb < rb do
-        bottoms[#bottoms + 1] = { y0 = H - math.min(yb + step, rb), y1 = H - yb,
-                                  inset = inset(yb + step / 2, rb, shape.kind) }
-        yb = yb + step
-    end
-    for i = #bottoms, 1, -1 do rows[#rows + 1] = bottoms[i] end
-    return rows
-end
-
 local function HideShell()
-    for _, t in ipairs(ui.edgeTex) do t:Hide() end
-    for _, t in ipairs(ui.fillTex) do t:Hide() end
-    ui.edgeCount, ui.fillCount = 0, 0
+    for _, pool in ipairs({ ui.edgeTex, ui.fillTex, ui.hiTex, ui.loTex, ui.noiseTex }) do
+        for _, t in ipairs(pool) do t:Hide() end
+    end
+    ui.edgeCount, ui.fillCount, ui.hiCount, ui.loCount, ui.noiseCount = 0, 0, 0, 0, 0
 end
+
+local CELL = 3 -- size of one "pixel" of the window outline
 
 local function RebuildShell(W, H)
     local shape = SHAPES[DB.shapeIndex] or SHAPES[1]
-    local rows = ShapeRows(W, H, shape)
-    local e, f = 0, 0
-    local B = 3 -- border thickness
+    local style = STYLES[DB.styleIndex] or STYLES[1]
+    local cols, rows = math.ceil(W / CELL), math.ceil(H / CELL)
 
-    local function edge(x0, y0, x1, y1)
-        if x1 <= x0 or y1 <= y0 then return end
-        e = e + 1
-        local t = ui.edgeTex[e]
-        if not t then
-            t = ui.shell:CreateTexture(nil, "BACKGROUND", nil, -8)
-            ui.edgeTex[e] = t
+    -- 1. Which cells are inside the outline?
+    local mask = {}
+    for r = 1, rows do
+        local spans = shape.spans((r - 0.5) * CELL, W, H)
+        local row = {}
+        for c = 1, cols do
+            local x = (c - 0.5) * CELL
+            local inside = false
+            for _, sp in ipairs(spans) do
+                if x >= sp[1] and x <= sp[2] then inside = true break end
+            end
+            row[c] = inside
         end
-        t:ClearAllPoints()
-        t:SetPoint("TOPLEFT", ui.shell, "TOPLEFT", x0, -y0)
-        t:SetSize(x1 - x0, y1 - y0)
-        t:Show()
-    end
-    local function fill(x0, y0, x1, y1)
-        if x1 <= x0 or y1 <= y0 then return end
-        f = f + 1
-        local t = ui.fillTex[f]
-        if not t then
-            t = ui.shell:CreateTexture(nil, "BACKGROUND", nil, -7)
-            ui.fillTex[f] = t
-        end
-        t:ClearAllPoints()
-        t:SetPoint("TOPLEFT", ui.shell, "TOPLEFT", x0, -y0)
-        t:SetSize(x1 - x0, y1 - y0)
-        t:Show()
+        mask[r] = row
     end
 
-    for _, r in ipairs(rows) do
-        local y0, y1, inset = r.y0, r.y1, r.inset
-        -- border ring (so translucent shells don't double-blend)
-        local ey0, ey1 = y0, y1
-        if ey0 < B then
-            local cut = math.min(ey1, B)
-            edge(inset, ey0, W - inset, cut)
-            ey0 = cut
+    -- 2. Classify cells: 1 border, 2 fill, 3 bevel highlight, 4 bevel shadow
+    local function onEdge(r, c)
+        if not mask[r][c] then return false end
+        return r == 1 or r == rows or c == 1 or c == cols
+            or not mask[r - 1][c] or not mask[r + 1][c]
+            or not mask[r][c - 1] or not mask[r][c + 1]
+    end
+    local function kind(r, c)
+        if not mask[r][c] then return 0 end
+        if onEdge(r, c) then return 1 end
+        if style.bevel then
+            if onEdge(r - 1, c) or onEdge(r, c - 1) then return 3 end
+            if onEdge(r + 1, c) or onEdge(r, c + 1) then return 4 end
         end
-        if ey1 > H - B then
-            local cut = math.max(ey0, H - B)
-            edge(inset, cut, W - inset, ey1)
-            ey1 = cut
-        end
-        if ey1 > ey0 then
-            edge(inset, ey0, inset + B, ey1)
-            edge(W - inset - B, ey0, W - inset, ey1)
-        end
-        -- body fill
-        fill(inset + B, math.max(y0, B), W - inset - B, math.min(y1, H - B))
+        return 2
     end
 
-    for i = e + 1, #ui.edgeTex do ui.edgeTex[i]:Hide() end
-    for i = f + 1, #ui.fillTex do ui.fillTex[i]:Hide() end
-    ui.edgeCount, ui.fillCount = e, f
+    -- 3. Turn runs of cells into rectangles, merging identical runs down the rows
+    local rects, prev = {}, {}
+    for r = 1, rows do
+        local cur = {}
+        local c = 1
+        while c <= cols do
+            local k = kind(r, c)
+            if k == 0 then
+                c = c + 1
+            else
+                local c0 = c
+                while c + 1 <= cols and kind(r, c + 1) == k do c = c + 1 end
+                local key = k .. ":" .. c0 .. ":" .. (c - c0 + 1)
+                local rc = prev[key]
+                if rc then
+                    rc.h = rc.h + 1
+                else
+                    rc = { k = k, c0 = c0, len = c - c0 + 1, r0 = r, h = 1 }
+                    rects[#rects + 1] = rc
+                end
+                cur[key] = rc
+                c = c + 1
+            end
+        end
+        prev = cur
+    end
+
+    -- 4. Draw them
+    local pools = {
+        [1] = { ui.edgeTex, -8 }, [2] = { ui.fillTex, -7 },
+        [3] = { ui.hiTex, -6 },   [4] = { ui.loTex, -6 },
+    }
+    local counts = { 0, 0, 0, 0 }
+    for _, rc in ipairs(rects) do
+        local pool = pools[rc.k]
+        counts[rc.k] = counts[rc.k] + 1
+        local tx = pool[1][counts[rc.k]]
+        if not tx then
+            tx = ui.shell:CreateTexture(nil, "BACKGROUND", nil, pool[2])
+            pool[1][counts[rc.k]] = tx
+        end
+        tx:ClearAllPoints()
+        tx:SetPoint("TOPLEFT", ui.shell, "TOPLEFT", (rc.c0 - 1) * CELL, -(rc.r0 - 1) * CELL)
+        tx:SetSize(rc.len * CELL, rc.h * CELL)
+        tx:Show()
+    end
+    for k = 1, 4 do
+        for i = counts[k] + 1, #pools[k][1] do pools[k][1][i]:Hide() end
+    end
+    ui.edgeCount, ui.fillCount, ui.hiCount, ui.loCount = counts[1], counts[2], counts[3], counts[4]
+
+    -- 5. Stone speckle: scattered lighter/darker cells on the fill (same pattern every time)
+    local n = 0
+    if style.stone then
+        local seed = 977
+        local function rnd() seed = (seed * 16807) % 2147483647; return seed / 2147483647 end
+        local want = math.floor(cols * rows * 0.05)
+        for _ = 1, want * 3 do
+            if n >= want then break end
+            local r = 2 + math.floor(rnd() * (rows - 2))
+            local c = 2 + math.floor(rnd() * (cols - 2))
+            if r < rows and c < cols and kind(r, c) == 2 then
+                local wide = (rnd() < 0.35 and kind(r, c + 1) == 2) and 2 or 1
+                n = n + 1
+                local tx = ui.noiseTex[n]
+                if not tx then
+                    tx = ui.shell:CreateTexture(nil, "BACKGROUND", nil, -5)
+                    ui.noiseTex[n] = tx
+                end
+                tx:ClearAllPoints()
+                tx:SetPoint("TOPLEFT", ui.shell, "TOPLEFT", (c - 1) * CELL, -(r - 1) * CELL)
+                tx:SetSize(wide * CELL, CELL)
+                tx.lvl = (n % 4) - 1.5
+                tx:Show()
+            end
+        end
+    end
+    for i = n + 1, #ui.noiseTex do ui.noiseTex[i]:Hide() end
+    ui.noiseCount = n
 end
 
 local function RebuildScan(w, h)
@@ -523,55 +732,202 @@ local function RebuildScan(w, h)
     for i = n + 1, #ui.scan do ui.scan[i]:Hide() end
 end
 
+-- Screen bezel, rivets, wings, parchment grain and vignette for the Forever styles
+local function RebuildDecor(lcdW, lcdH, minimal)
+    local st = STYLES[DB.styleIndex] or STYLES[1]
+    local shape = SHAPES[DB.shapeIndex] or SHAPES[1]
+    local lcd = ui.lcd
+
+    -- Metal frame around the screen (the screen looks recessed)
+    local showBezel = (not minimal) and (st.bezel or st.thin) and true or false
+    local t = st.thin and 2 or 4
+    local o = st.thin and 5 or 4
+    local b = ui.bezel
+    for i = 1, 4 do b[i]:ClearAllPoints() end
+    b[1]:SetPoint("TOPLEFT", lcd, "TOPLEFT", -o, o);         b[1]:SetSize(lcdW + 2 * o, t)
+    b[2]:SetPoint("TOPLEFT", lcd, "TOPLEFT", -o, o);         b[2]:SetSize(t, lcdH + 2 * o)
+    b[3]:SetPoint("BOTTOMLEFT", lcd, "BOTTOMLEFT", -o, -o);  b[3]:SetSize(lcdW + 2 * o, t)
+    b[4]:SetPoint("TOPRIGHT", lcd, "TOPRIGHT", o, o);        b[4]:SetSize(t, lcdH + 2 * o)
+    for i = 1, 4 do b[i]:SetShown(showBezel) end
+
+    -- Rivets in the bezel corners
+    local sd = ui.studs
+    for i = 1, 4 do sd[i]:ClearAllPoints(); sd[i]:SetSize(4, 4) end
+    sd[1]:SetPoint("TOPLEFT", lcd, "TOPLEFT", -4, 4)
+    sd[2]:SetPoint("TOPRIGHT", lcd, "TOPRIGHT", 4, 4)
+    sd[3]:SetPoint("BOTTOMLEFT", lcd, "BOTTOMLEFT", -4, -4)
+    sd[4]:SetPoint("BOTTOMRIGHT", lcd, "BOTTOMRIGHT", 4, -4)
+    for i = 1, 4 do sd[i]:SetShown(showBezel and st.studs and true or false) end
+
+    -- Wings either side of the title (skipped on the narrow egg/digivice tops)
+    local showWings = st.wings and not minimal and not shape.iconCenter and true or false
+    ui.wingL:ClearAllPoints()
+    ui.wingL:SetPoint("RIGHT", ui.title, "LEFT", -4, 0)
+    ui.wingR:ClearAllPoints()
+    ui.wingR:SetPoint("LEFT", ui.title, "RIGHT", 4, 0)
+    ui.wingL:SetShown(showWings)
+    ui.wingR:SetShown(showWings)
+
+    -- Parchment grain
+    local want = st.parchment and math.floor(lcdW * lcdH / 380) or 0
+    local seed = 4242
+    local function rnd() seed = (seed * 16807) % 2147483647; return seed / 2147483647 end
+    for i = 1, want do
+        local tx = ui.lcdNoise[i]
+        if not tx then
+            tx = lcd:CreateTexture(nil, "ARTWORK", nil, -1)
+            ui.lcdNoise[i] = tx
+        end
+        local w = (rnd() < 0.3) and 6 or 3
+        tx:ClearAllPoints()
+        tx:SetPoint("TOPLEFT", lcd, "TOPLEFT", 4 + math.floor(rnd() * (lcdW - 12)),
+                    -(4 + math.floor(rnd() * (lcdH - 10))))
+        tx:SetSize(w, 3)
+        tx.lvl = (rnd() < 0.5) and -1 or 1
+        tx:Show()
+    end
+    for i = want + 1, #ui.lcdNoise do ui.lcdNoise[i]:Hide() end
+    ui.lcdNoiseCount = want
+
+    -- Darkened edges, like aged paper
+    for i, v in ipairs(ui.vign) do
+        local side = (i - 1) % 4 + 1
+        local k = (i <= 4) and 0 or 6
+        v:ClearAllPoints()
+        if side == 1 then
+            v:SetPoint("TOPLEFT", lcd, "TOPLEFT", 3, -(3 + k)); v:SetSize(lcdW - 6, 6)
+        elseif side == 2 then
+            v:SetPoint("BOTTOMLEFT", lcd, "BOTTOMLEFT", 3, 3 + k); v:SetSize(lcdW - 6, 6)
+        elseif side == 3 then
+            v:SetPoint("TOPLEFT", lcd, "TOPLEFT", 3 + k, -3); v:SetSize(6, lcdH - 6)
+        else
+            v:SetPoint("TOPRIGHT", lcd, "TOPRIGHT", -(3 + k), -3); v:SetSize(6, lcdH - 6)
+        end
+        v:SetShown(st.parchment and true or false)
+    end
+end
+
 ---------------------------------------------------------------------
 -- Style (colors + fonts): safe to apply in combat
 ---------------------------------------------------------------------
 local function ApplyFonts()
     if not ui then return end
     local base = DB.textSize
+    local st = STYLES[DB.styleIndex] or STYLES[1]
     for _, e in ipairs(ui.fonts) do
-        SetFS(e.fs, math.max(6, base + e.off))
+        SetFS(e.fs, math.max(6, base + e.off), (e.isTitle and st.titleFont) or nil)
     end
+end
+
+local function Mix(c, t, f)
+    return { c[1] + (t[1] - c[1]) * f, c[2] + (t[2] - c[2]) * f, c[3] + (t[3] - c[3]) * f }
 end
 
 local function ApplyStyle()
     if not ui then return end
     local P = Palette()
     local a = P.a
+    local st = STYLES[DB.styleIndex] or STYLES[1]
+    local light = Mix(P.edge, { 1, 1, 1 }, 0.35)
+    local dark  = Mix(P.edge, { 0, 0, 0 }, 0.5)
 
     ui.shell:SetAlpha(DB.alpha)
     ui.curAlpha = DB.alpha
 
+    -- Window body
     for i = 1, ui.edgeCount do
         ui.edgeTex[i]:SetColorTexture(P.edge[1], P.edge[2], P.edge[3], a.border)
     end
     for i = 1, ui.fillCount do
         ui.fillTex[i]:SetColorTexture(P.shell[1], P.shell[2], P.shell[3], a.shell)
     end
+    for i = 1, ui.hiCount do
+        ui.hiTex[i]:SetColorTexture(light[1], light[2], light[3], a.border)
+    end
+    for i = 1, ui.loCount do
+        ui.loTex[i]:SetColorTexture(dark[1], dark[2], dark[3], a.border)
+    end
+    for i = 1, ui.noiseCount do
+        local t = ui.noiseTex[i]
+        local f = 1 + t.lvl * 0.09
+        t:SetColorTexture(clamp(P.shell[1] * f, 0, 1), clamp(P.shell[2] * f, 0, 1),
+                          clamp(P.shell[3] * f, 0, 1), a.shell * 0.9)
+    end
 
+    -- Screen bezel: top/left in shadow, bottom/right lit
+    local bz = ui.bezel
+    if st.thin then
+        for i = 1, 4 do bz[i]:SetColorTexture(P.edge[1], P.edge[2], P.edge[3], a.border) end
+    else
+        bz[1]:SetColorTexture(dark[1], dark[2], dark[3], a.border)
+        bz[2]:SetColorTexture(dark[1], dark[2], dark[3], a.border)
+        bz[3]:SetColorTexture(light[1], light[2], light[3], a.border)
+        bz[4]:SetColorTexture(light[1], light[2], light[3], a.border)
+    end
+    for _, sd in ipairs(ui.studs) do
+        sd:SetColorTexture(P.title[1], P.title[2], P.title[3], a.title)
+    end
+
+    -- Screen
     ui.lcd:SetBackdropColor(P.screen[1], P.screen[2], P.screen[3], a.screen)
     ui.lcd:SetBackdropBorderColor(P.ink[1], P.ink[2], P.ink[3], a.ink)
+    for i = 1, ui.lcdNoiseCount do
+        local t = ui.lcdNoise[i]
+        local f = 1 + t.lvl * 0.06
+        t:SetColorTexture(clamp(P.screen[1] * f, 0, 1), clamp(P.screen[2] * f, 0, 1),
+                          clamp(P.screen[3] * f, 0, 1), a.screen * 0.8)
+    end
+    for _, v in ipairs(ui.vign) do
+        v:SetColorTexture(0.25, 0.12, 0.02, v.alphaVal * a.screen)
+    end
 
+    -- Text
     ApplyFonts()
     for _, e in ipairs(ui.fonts) do
         if e.ink then e.fs:SetTextColor(P.ink[1], P.ink[2], P.ink[3], a.ink) end
     end
     ui.title:SetTextColor(P.title[1], P.title[2], P.title[3], a.title)
 
+    -- Buttons: flat, metal-beveled (Classic) or thin gold outline (Enhanced)
     for _, b in ipairs(ui.styled) do
         b.bg:SetColorTexture(P.edge[1], P.edge[2], P.edge[3], a.shell)
+        local L = b.lines
+        if st.btnBevel then
+            L[1]:SetColorTexture(light[1], light[2], light[3], 1)
+            L[2]:SetColorTexture(light[1], light[2], light[3], 1)
+            L[3]:SetColorTexture(dark[1], dark[2], dark[3], 1)
+            L[4]:SetColorTexture(dark[1], dark[2], dark[3], 1)
+            for i = 1, 4 do L[i]:Show() end
+            b.label:SetTextColor(P.title[1], P.title[2], P.title[3])
+        elseif st.outline then
+            for i = 1, 4 do
+                L[i]:SetColorTexture(P.title[1], P.title[2], P.title[3], a.title)
+                L[i]:Show()
+            end
+            b.label:SetTextColor(P.title[1], P.title[2], P.title[3])
+        else
+            for i = 1, 4 do L[i]:Hide() end
+            b.label:SetTextColor(1, 0.95, 0.9)
+        end
     end
 
+    -- Recessed troughs behind the bars (Classic styles)
+    local tc = Mix(P.edge, { 0, 0, 0 }, 0.55)
+    for _, row in ipairs({ ui.food, ui.joy, ui.exp }) do
+        row.trough:SetColorTexture(tc[1], tc[2], tc[3], a.border)
+    end
+
+    -- Sprites
     local lcdMap = {
         ["#"] = { P.ink[1], P.ink[2], P.ink[3], a.ink },
         ["o"] = { P.empty[1], P.empty[2], P.empty[3], a.screen },
     }
     for _, sp in ipairs(ui.lcdSprites) do ColorSprite(sp, lcdMap) end
-
     local gc = DB.minimal and { 1, 1, 1, 1 } or { P.title[1], P.title[2], P.title[3], a.title }
     for _, sp in ipairs(ui.icons) do ColorSprite(sp, { ["#"] = gc }) end
     ColorSprite(ui.attn, { ["#"] = { 0.9, 0.1, 0.1, 1 } })
 
+    if SkinAll then SkinAll() end
     UpdateUI()
 end
 
@@ -585,6 +941,7 @@ local function SavePos()
 end
 
 local function PlaceBar(row, y, size, pitch, startX, labelX)
+    local st = STYLES[DB.styleIndex] or STYLES[1]
     row.label:ClearAllPoints()
     row.label:SetPoint("TOPLEFT", ui.lcd, "TOPLEFT", labelX, y)
     for i, seg in ipairs(row.segs) do
@@ -592,6 +949,10 @@ local function PlaceBar(row, y, size, pitch, startX, labelX)
         seg:ClearAllPoints()
         seg:SetPoint("TOPLEFT", ui.lcd, "TOPLEFT", startX + (i - 1) * pitch, y + 1)
     end
+    row.trough:ClearAllPoints()
+    row.trough:SetPoint("TOPLEFT", ui.lcd, "TOPLEFT", startX - 3, y + 4)
+    row.trough:SetSize(9 * pitch + size + 6, size + 6)
+    row.trough:SetShown(st.trough and true or false)
 end
 
 local function ApplyLayout()
@@ -640,7 +1001,7 @@ local function ApplyLayout()
 
     if DB.minimal then
         page = 1
-        local w = clamp(190 + (base - 11) * 14, 170, 340)
+        local w = clamp(210 + (base - 11) * 14, 190, 360)
         local headH = base + 3
         local rowH = base + 3
         local barsTop = 6 + headH + 6
@@ -674,32 +1035,36 @@ local function ApplyLayout()
             m:SetPoint("TOPRIGHT", lcd, "TOPRIGHT", -8, -(barsTop + (i - 1) * rowH))
         end
 
-        local bw = (w - 24) / 2
+        local bw = (w - 24) / 3
         ui.feed:ClearAllPoints()
         ui.feed:SetSize(bw, bh)
         ui.feed:SetPoint("BOTTOMLEFT", shell, "BOTTOMLEFT", 8, 8)
         ui.petBtn:ClearAllPoints()
         ui.petBtn:SetSize(bw, bh)
-        ui.petBtn:SetPoint("BOTTOMRIGHT", shell, "BOTTOMRIGHT", -8, 8)
+        ui.petBtn:SetPoint("BOTTOM", shell, "BOTTOM", 0, 8)
+        ui.pickBtn:ClearAllPoints()
+        ui.pickBtn:SetSize(bw, bh)
+        ui.pickBtn:SetPoint("BOTTOMRIGHT", shell, "BOTTOMRIGHT", -8, 8)
 
         -- Icons sit just above the strip
         Put(ui.gear,   "TOPRIGHT", 0,   3, "BOTTOMRIGHT")
-        Put(ui.pick,   "TOPRIGHT", -18, 3, "BOTTOMRIGHT")
-        Put(ui.maxBtn, "TOPRIGHT", -36, 3, "BOTTOMRIGHT")
+        Put(ui.maxBtn, "TOPRIGHT", -18, 3, "BOTTOMRIGHT")
         ui.pageBtn:Hide()
         ui.minBtn:Hide()
         ui.maxBtn:Show()
 
         RebuildScan(w, h)
+        RebuildDecor(w, h, true)
     else
         local shape = SHAPES[DB.shapeIndex] or SHAPES[1]
         local padT, padS = shape.padTop, shape.padSide
         local nameH, levelH, faceH = base + 3, base + 1, base + 3
         local rowH = base + 5
-        local bw = math.max(80, base * 5.2 + 16)
+        local bw = math.max(58, base * 4.6 + 10)
         local btnH = math.max(26, base + 12)
         local btnPad = shape.btnPad
-        local shellW = math.max(200 + (padS - 12) * 2, 2 * bw + 2 * btnPad + 8)
+        local btnBottom = shape.btnBottom or 14
+        local shellW = math.max(200 + (padS - 12) * 2, 3 * bw + 8 + 2 * btnPad)
         local lcdW = shellW - 2 * padS
 
         local levelY = 8 + nameH + 2
@@ -708,7 +1073,7 @@ local function ApplyLayout()
         local areaBottom = faceY + faceH
         local barsTop = areaBottom + 6
         local lcdH = barsTop + 3 * rowH + 4
-        local shellH = padT + lcdH + 14 + btnH + 14
+        local shellH = padT + lcdH + 14 + btnH + btnBottom
 
         shell:SetSize(shellW, shellH)
         RebuildShell(shellW, shellH)
@@ -716,6 +1081,8 @@ local function ApplyLayout()
         lcd:SetPoint("TOPLEFT", shell, "TOPLEFT", padS, -padT)
         lcd:SetSize(lcdW, lcdH)
         ui.title:Show()
+        ui.title:ClearAllPoints()
+        ui.title:SetPoint("TOP", shell, "TOP", 0, -(shape.titleY or 8))
 
         ui.name:ClearAllPoints()
         ui.name:SetPoint("TOP", lcd, "TOP", 0, -8)
@@ -755,24 +1122,35 @@ local function ApplyLayout()
             m:SetPoint("TOPRIGHT", lcd, "TOPRIGHT", -8, -(modelY + 8 + (i - 1) * 18))
         end
 
+        -- Three buttons side by side, like the original Tamagotchi's A / B / C
         ui.feed:ClearAllPoints()
         ui.feed:SetSize(bw, btnH)
-        ui.feed:SetPoint("BOTTOMLEFT", shell, "BOTTOMLEFT", btnPad, 14)
+        ui.feed:SetPoint("BOTTOM", shell, "BOTTOM", -(bw + 4), btnBottom)
         ui.petBtn:ClearAllPoints()
         ui.petBtn:SetSize(bw, btnH)
-        ui.petBtn:SetPoint("BOTTOMRIGHT", shell, "BOTTOMRIGHT", -btnPad, 14)
+        ui.petBtn:SetPoint("BOTTOM", shell, "BOTTOM", 0, btnBottom)
+        ui.pickBtn:ClearAllPoints()
+        ui.pickBtn:SetSize(bw, btnH)
+        ui.pickBtn:SetPoint("BOTTOM", shell, "BOTTOM", bw + 4, btnBottom)
 
         -- Icon row between the title and the screen, right-aligned
         local iy = -(padT - 18)
-        Put(ui.gear,    "TOPRIGHT", -padS,        iy)
-        Put(ui.pageBtn, "TOPRIGHT", -(padS + 18), iy)
-        Put(ui.pick,    "TOPRIGHT", -(padS + 36), iy)
-        Put(ui.minBtn,  "TOPRIGHT", -(padS + 54), iy)
+        if shape.iconCenter then
+            local x0 = shellW / 2 - 25
+            Put(ui.minBtn,  "TOPLEFT", x0,      iy, "TOPLEFT")
+            Put(ui.pageBtn, "TOPLEFT", x0 + 18, iy, "TOPLEFT")
+            Put(ui.gear,    "TOPLEFT", x0 + 36, iy, "TOPLEFT")
+        else
+            Put(ui.gear,    "TOPRIGHT", -padS,        iy)
+            Put(ui.pageBtn, "TOPRIGHT", -(padS + 18), iy)
+            Put(ui.minBtn,  "TOPRIGHT", -(padS + 36), iy)
+        end
         ui.pageBtn:Show()
         ui.minBtn:Show()
         ui.maxBtn:Hide()
 
         RebuildScan(lcdW, lcdH)
+        RebuildDecor(lcdW, lcdH, false)
     end
 
     ApplyStyle()
@@ -1131,6 +1509,17 @@ local function StyleButton(btn, text)
     local bg = btn:CreateTexture(nil, "BACKGROUND")
     bg:SetAllPoints()
     btn.bg = bg
+    -- 2px edge lines: lit/shadowed for the metal look, or a thin gold outline
+    local L = {}
+    for i = 1, 4 do
+        L[i] = btn:CreateTexture(nil, "ARTWORK")
+        L[i]:Hide()
+    end
+    L[1]:SetPoint("TOPLEFT");     L[1]:SetPoint("TOPRIGHT");    L[1]:SetHeight(2)
+    L[2]:SetPoint("TOPLEFT");     L[2]:SetPoint("BOTTOMLEFT");  L[2]:SetWidth(2)
+    L[3]:SetPoint("BOTTOMLEFT");  L[3]:SetPoint("BOTTOMRIGHT"); L[3]:SetHeight(2)
+    L[4]:SetPoint("TOPRIGHT");    L[4]:SetPoint("BOTTOMRIGHT"); L[4]:SetWidth(2)
+    btn.lines = L
     local fs = btn:CreateFontString(nil, "OVERLAY")
     SetFS(fs, 11)
     fs:SetPoint("CENTER")
@@ -1153,6 +1542,8 @@ local function MakeBar(parent, label, fonts)
     fs:SetText(label)
     table.insert(fonts, { fs = fs, off = -1, ink = true })
     local row = { label = fs, segs = {} }
+    row.trough = parent:CreateTexture(nil, "ARTWORK", nil, -1)
+    row.trough:Hide()
     for i = 1, 10 do
         row.segs[i] = parent:CreateTexture(nil, "ARTWORK")
     end
@@ -1262,6 +1653,7 @@ local function BuildUI()
     end)
 
     local title = NewFS(shell, 0, false)
+    fonts[#fonts].isTitle = true
     title:SetPoint("TOP", 0, -8)
     title:SetText("AZEROGOTCHI")
 
@@ -1313,10 +1705,31 @@ local function BuildUI()
     ui = { shell = shell, lcd = lcd, title = title, name = name, level = level,
            face = face, model = model, fonts = fonts, pageText = pageText,
            edgeTex = {}, fillTex = {}, edgeCount = 0, fillCount = 0,
+           hiTex = {}, loTex = {}, hiCount = 0, loCount = 0,
+           noiseTex = {}, noiseCount = 0, lcdNoise = {}, lcdNoiseCount = 0,
            lcdSprites = {}, icons = {}, mess = {}, scan = {}, styled = {}, maxLines = 6 }
     ui.food = MakeBar(lcd, "FOOD", fonts)
     ui.joy  = MakeBar(lcd, "JOY",  fonts)
     ui.exp  = MakeBar(lcd, "EXP",  fonts)
+
+    -- Decorations for the Forever styles (hidden unless the style uses them)
+    ui.bezel, ui.studs, ui.vign = {}, {}, {}
+    for i = 1, 4 do
+        ui.bezel[i] = shell:CreateTexture(nil, "BACKGROUND", nil, -4)
+        ui.bezel[i]:Hide()
+        ui.studs[i] = shell:CreateTexture(nil, "BACKGROUND", nil, -3)
+        ui.studs[i]:Hide()
+    end
+    for i = 1, 8 do
+        local v = lcd:CreateTexture(nil, "ARTWORK", nil, -2)
+        v.alphaVal = (i <= 4) and 0.16 or 0.08
+        v:Hide()
+        ui.vign[i] = v
+    end
+    ui.wingL = BuildSprite(shell, WING_L, 2)
+    ui.wingR = BuildSprite(shell, WING_R, 2)
+    ui.wingL:Hide()
+    ui.wingR:Hide()
 
     -- Egg sprite (shown until the pet hatches at level 2)
     local egg = BuildSprite(lcd, EGG, 6)
@@ -1443,6 +1856,24 @@ local function BuildUI()
     end)
     ui.petBtn = petBtn
 
+    -- Switch pets: the third button (C)
+    local pickBtn = CreateFrame("Button", nil, shell)
+    StyleButton(pickBtn, "PETS")
+    table.insert(fonts, { fs = pickBtn.label, off = 0, ink = false })
+    table.insert(ui.styled, pickBtn)
+    pickBtn:SetScript("OnClick", function()
+        Click()
+        TogglePicker()
+    end)
+    pickBtn:HookScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:AddLine("Switch pets")
+        GameTooltip:AddLine("Pick another pet you've raised, or a random one.", 0.7, 0.7, 0.7)
+        GameTooltip:Show()
+    end)
+    pickBtn:HookScript("OnLeave", function() GameTooltip:Hide() end)
+    ui.pickBtn = pickBtn
+
     -- Icon buttons ---------------------------------------------------
     local function Icon(rows, tip, onClick)
         local b = BuildSprite(shell, rows, 2, "Button")
@@ -1453,7 +1884,6 @@ local function BuildUI()
     end
 
     ui.gear = Icon(GEAR, "Azerogotchi settings", function() ToggleOptions() end)
-    ui.pick = Icon(PAW, "Switch pets", function() TogglePicker() end)
     ui.minBtn = Icon(MINI, "Minimize", ToggleMinimal)
     ui.maxBtn = Icon(MAXI, "Restore full view", ToggleMinimal)
 
@@ -1477,7 +1907,7 @@ local function BuildUI()
     end)
     ui.pageBtn = pageBtn
 
-    ui.icons = { ui.gear, ui.pick, ui.minBtn, ui.maxBtn, pageBtn }
+    ui.icons = { ui.gear, ui.minBtn, ui.maxBtn, pageBtn, ui.wingL, ui.wingR }
     ui.maxBtn:Hide()
 
     if DB.hidden then shell:Hide() end
@@ -1494,6 +1924,38 @@ local DIALOG_BACKDROP = {
     insets = { left = 8, right = 8, top = 8, bottom = 8 },
 }
 
+-- Settings, info and pet-picker windows take on the interface style too
+local skinned = {}
+
+local function SkinFrame(f)
+    local st = STYLES[DB.styleIndex] or STYLES[1]
+    if st.bevel or st.thin then
+        local P = Palette()
+        f:SetBackdrop({
+            bgFile = "Interface\\Buttons\\WHITE8X8", edgeFile = "Interface\\Buttons\\WHITE8X8",
+            edgeSize = 3, insets = { left = 3, right = 3, top = 3, bottom = 3 },
+        })
+        f:SetBackdropColor(P.shell[1] * 0.5, P.shell[2] * 0.5, P.shell[3] * 0.5, 0.97)
+        f:SetBackdropBorderColor(P.edge[1], P.edge[2], P.edge[3], 1)
+    else
+        f:SetBackdrop(f.defaultBackdrop)
+        local c = f.defaultColor or { 1, 1, 1, 1 }
+        f:SetBackdropColor(c[1], c[2], c[3], c[4])
+        f:SetBackdropBorderColor(1, 1, 1, 1)
+    end
+end
+
+local function RegisterSkin(f, backdrop, color)
+    f.defaultBackdrop = backdrop
+    f.defaultColor = color
+    skinned[#skinned + 1] = f
+    SkinFrame(f)
+end
+
+SkinAll = function()
+    for _, f in ipairs(skinned) do SkinFrame(f) end
+end
+
 local diaryOffset = 0
 local DIARY_LINES = 8
 
@@ -1503,6 +1965,7 @@ local function BuildInfo()
     f:SetPoint("CENTER", -320, 0)
     f:SetFrameStrata("HIGH")
     f:SetBackdrop(DIALOG_BACKDROP)
+    RegisterSkin(f, DIALOG_BACKDROP)
     f:SetMovable(true)
     f:EnableMouse(true)
     f:SetClampedToScreen(true)
@@ -1660,12 +2123,13 @@ local function BuildPicker()
     f:SetSize(236, PICK_ROWS * 24 + 28)
     f:SetFrameStrata("HIGH")
     f:SetClampedToScreen(true)
-    f:SetBackdrop({
+    local pickerBackdrop = {
         bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
         edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
         edgeSize = 12, insets = { left = 3, right = 3, top = 3, bottom = 3 },
-    })
-    f:SetBackdropColor(0, 0, 0, 0.92)
+    }
+    f:SetBackdrop(pickerBackdrop)
+    RegisterSkin(f, pickerBackdrop, { 0, 0, 0, 0.92 })
     f:EnableMouse(true)
     f:EnableMouseWheel(true)
     f:SetScript("OnMouseWheel", function(_, d)
@@ -1903,6 +2367,7 @@ local function BuildOptions()
     o:SetPoint("CENTER")
     o:SetFrameStrata("HIGH")
     o:SetBackdrop(DIALOG_BACKDROP)
+    RegisterSkin(o, DIALOG_BACKDROP)
     o:SetMovable(true)
     o:EnableMouse(true)
     o:SetClampedToScreen(true)
@@ -1919,7 +2384,7 @@ local function BuildOptions()
     close:SetPoint("TOPRIGHT", -4, -4)
 
     -- Scrollable content area
-    local CONTENT_H = 870
+    local CONTENT_H = 900
     local VIEW_H = 540 - 44 - 80
     local scroll = CreateFrame("ScrollFrame", nil, o)
     scroll:SetPoint("TOPLEFT", 16, -44)
@@ -1964,6 +2429,8 @@ local function BuildOptions()
             local t = THEMES[DB.themeIndex]
             for k in pairs(DEFAULTS.colors) do DB.colors[k] = ThemeColor(t, k) end
             DB.shapeIndex = t.shape
+            DB.styleIndex = t.style or 1
+            if t.font then DB.fontIndex = t.font DB.pixel = false end
             if optionsFrame then optionsFrame.refresh() end
             ApplyLayout()
         end)
@@ -1976,23 +2443,31 @@ local function BuildOptions()
             ApplyLayout()
         end)
 
-    local minimalCb = MakeCheck(c, "Minimal mode (compact bars only)", -90,
+    local styleCycle = MakeCycle(c, "Style", -92,
+        function() return STYLES[DB.styleIndex].name end,
+        function(dir)
+            local n = #STYLES
+            DB.styleIndex = ((DB.styleIndex - 1 + dir) % n) + 1
+            ApplyLayout()
+        end)
+
+    local minimalCb = MakeCheck(c, "Minimal mode (compact bars only)", -120,
         function() return DB.minimal end,
         function(v) DB.minimal = v if v then page = 1 end ApplyLayout() end)
 
-    local pixelCb = MakeCheck(c, "Pixelated retro text", -116,
+    local pixelCb = MakeCheck(c, "Pixelated retro text", -146,
         function() return DB.pixel end,
         function(v) DB.pixel = v ApplyLayout() end)
 
-    local scanCb = MakeCheck(c, "LCD scanlines", -142,
+    local scanCb = MakeCheck(c, "LCD scanlines", -172,
         function() return DB.scanlines end,
         function(v) DB.scanlines = v ApplyLayout() end)
 
-    local fadeCb = MakeCheck(c, "Fade when mouse is away", -168,
+    local fadeCb = MakeCheck(c, "Fade when mouse is away", -198,
         function() return DB.fade end,
         function(v) DB.fade = v end)
 
-    local fontCycle = MakeCycle(c, "Font", -200,
+    local fontCycle = MakeCycle(c, "Font", -230,
         function() return (FONT_CHOICES[DB.fontIndex] or FONT_CHOICES[1]).name end,
         function(dir)
             local n = #FONT_CHOICES
@@ -2000,34 +2475,34 @@ local function BuildOptions()
             ApplyLayout()
         end)
 
-    local scale = MakeSlider(c, "Scale", 0.6, 1.6, 0.05, -234,
+    local scale = MakeSlider(c, "Scale", 0.6, 1.6, 0.05, -264,
         function() return DB.scale end,
         function(v) DB.scale = v ApplyLayout() end,
         function(v) return ("%d%%"):format(v * 100 + 0.5) end)
 
-    local text = MakeSlider(c, "Text size", 8, 20, 1, -282,
+    local text = MakeSlider(c, "Text size", 8, 20, 1, -312,
         function() return DB.textSize end,
         function(v) DB.textSize = v ApplyLayout() end,
         function(v) return tostring(v) end)
 
-    local opacity = MakeSlider(c, "Frame opacity", 0.2, 1, 0.05, -330,
+    local opacity = MakeSlider(c, "Frame opacity", 0.2, 1, 0.05, -360,
         function() return DB.alpha end,
         function(v) DB.alpha = v ApplyStyle() end,
         function(v) return ("%d%%"):format(v * 100 + 0.5) end)
 
     local hdr = c:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    hdr:SetPoint("TOPLEFT", 20, -382)
+    hdr:SetPoint("TOPLEFT", 20, -412)
     hdr:SetText("Colors and opacity")
-    local sw1 = MakeSwatch(c, "Shell",       "shell",  -404)
-    local sw2 = MakeSwatch(c, "Screen",      "screen", -434)
-    local sw3 = MakeSwatch(c, "Text & bars", "ink",    -464)
-    local sw4 = MakeSwatch(c, "Border",      "border", -494)
-    local sw5 = MakeSwatch(c, "Title text",  "title",  -524)
+    local sw1 = MakeSwatch(c, "Shell",       "shell",  -434)
+    local sw2 = MakeSwatch(c, "Screen",      "screen", -464)
+    local sw3 = MakeSwatch(c, "Text & bars", "ink",    -494)
+    local sw4 = MakeSwatch(c, "Border",      "border", -524)
+    local sw5 = MakeSwatch(c, "Title text",  "title",  -554)
 
     -- Pet ----------------------------------------------------------
-    Header("Pet", -570)
+    Header("Pet", -600)
 
-    local anim = MakeSlider(c, "Pet animations", 0, 4, 1, -596,
+    local anim = MakeSlider(c, "Pet animations", 0, 4, 1, -626,
         function() return DB.animLevel end,
         function(v)
             DB.animLevel = v
@@ -2040,26 +2515,26 @@ local function BuildOptions()
         end,
         function(v) return ANIM_LABELS[v] or tostring(v) end)
 
-    local attn = MakeSlider(c, "Attention calls", 0, 2, 1, -644,
+    local attn = MakeSlider(c, "Attention calls", 0, 2, 1, -674,
         function() return DB.attn end,
         function(v) DB.attn = v attnActive = false UpdateUI() end,
         function(v) return ({ [0] = "Off", "Icon", "Icon + sound" })[v] or tostring(v) end)
 
-    local sfxCb = MakeCheck(c, "Button sounds", -692,
+    local sfxCb = MakeCheck(c, "Button sounds", -722,
         function() return DB.sfx end,
         function(v) DB.sfx = v end)
 
     -- Feeding ------------------------------------------------------
-    Header("Feeding", -736)
+    Header("Feeding", -766)
 
-    local modeCycle = MakeCycle(c, "Auto pick", -762,
+    local modeCycle = MakeCycle(c, "Auto pick", -792,
         function() return FOOD_MODES[DB.foodMode] end,
         function(dir)
             DB.foodMode = ((DB.foodMode - 1 + dir) % #FOOD_MODES) + 1
             RefreshFood()
         end)
 
-    local foodCycle = MakeCycle(c, "Food", -792,
+    local foodCycle = MakeCycle(c, "Food", -822,
         FoodLabel,
         function(dir)
             local list = { false } -- false = Auto
@@ -2078,7 +2553,7 @@ local function BuildOptions()
         end)
 
     local foodNote = c:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    foodNote:SetPoint("TOPLEFT", 20, -820)
+    foodNote:SetPoint("TOPLEFT", 20, -850)
     foodNote:SetWidth(250)
     foodNote:SetJustifyH("LEFT")
     foodNote:SetText("Auto picks only when your chosen food is out of stock. You can also drop an item on the Feed button.")
@@ -2095,7 +2570,7 @@ local function BuildOptions()
     reset:SetText("Reset to defaults")
 
     o.refresh = function()
-        themeCycle.refresh(); shapeCycle.refresh(); fontCycle.refresh()
+        themeCycle.refresh(); shapeCycle.refresh(); styleCycle.refresh(); fontCycle.refresh()
         minimalCb.refresh(); pixelCb.refresh(); scanCb.refresh(); fadeCb.refresh()
         scale.refresh(); text.refresh(); opacity.refresh()
         sw1.refresh(); sw2.refresh(); sw3.refresh(); sw4.refresh(); sw5.refresh()
@@ -2118,6 +2593,7 @@ local function BuildOptions()
         DB.alpha = DEFAULTS.alpha
         DB.themeIndex = DEFAULTS.themeIndex
         DB.shapeIndex = DEFAULTS.shapeIndex
+        DB.styleIndex = DEFAULTS.styleIndex
         for k, v in pairs(DEFAULTS.alphas) do DB.alphas[k] = v end
         for k, v in pairs(DEFAULTS.colors) do DB.colors[k] = copyColor(v) end
         ScheduleAnim()
@@ -2327,6 +2803,7 @@ local function InitDB()
     DB.alpha = clamp(DB.alpha, 0.2, 1)
     if not THEMES[DB.themeIndex or 0] then DB.themeIndex = DEFAULTS.themeIndex end
     if not SHAPES[DB.shapeIndex or 0] then DB.shapeIndex = DEFAULTS.shapeIndex end
+    if not STYLES[DB.styleIndex or 0] then DB.styleIndex = DEFAULTS.styleIndex end
 
     DB.alphas = DB.alphas or {}
     for k, v in pairs(DEFAULTS.alphas) do

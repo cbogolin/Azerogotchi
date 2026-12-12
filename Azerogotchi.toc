@@ -2,7 +2,7 @@
 ## Title: Azerogotchi
 ## Notes: A Tamagotchi-style tracker for your companion pets. Feed it, pet it, and watch it level up as you adventure.
 ## Author: Boghoblin
-## Version: 0.4
+## Version: 0.7
 ## SavedVariables: AzerogotchiDB, BogPetPalDB
 
 Azerogotchi.lua
